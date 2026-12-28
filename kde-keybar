@@ -17,6 +17,8 @@ A commented default is written on first run. Env overrides: KEYBAR_MARGIN, YDOTO
 import argparse
 import contextlib
 import copy
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -30,19 +32,39 @@ from array import array
 
 import gi
 
+# X11 session (e.g. Plasma X11): there is no layer-shell, so the bar becomes an X11 dock
+# window and follows Onboard instead of KWin's Wayland virtual keyboard. KEYBAR_BACKEND
+# (x11 / wayland) overrides the detection.
+X11 = os.environ.get("KEYBAR_BACKEND", "").lower() == "x11" or (
+    os.environ.get("KEYBAR_BACKEND", "").lower() != "wayland"
+    and (
+        os.environ.get("XDG_SESSION_TYPE") == "x11"
+        or (not os.environ.get("WAYLAND_DISPLAY") and bool(os.environ.get("DISPLAY")))
+    )
+)
+
 # gtk4-layer-shell must be loaded before libwayland-client, which GTK pulls in the
 # moment it is imported. Through PyGObject the reliable fix is LD_PRELOAD, so re-exec
 # ourselves once with it set. https://github.com/wmww/gtk4-layer-shell/blob/main/linking.md
 _LS_LIB = "libgtk4-layer-shell.so.0"
-if _LS_LIB not in os.environ.get("LD_PRELOAD", ""):
+if X11:
+    os.environ["GDK_BACKEND"] = "x11"
+elif _LS_LIB not in os.environ.get("LD_PRELOAD", ""):
     os.environ["LD_PRELOAD"] = (_LS_LIB + " " + os.environ.get("LD_PRELOAD", "")).strip()
     os.execv(sys.executable, [sys.executable, *sys.argv])
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
-from gi.repository import Gtk4LayerShell as GtkLayerShell  # noqa: E402
+
+if X11:
+    gi.require_version("GdkX11", "4.0")
+    from gi.repository import GdkX11  # noqa: E402
+
+    GtkLayerShell = None
+else:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as GtkLayerShell  # noqa: E402
 
 __version__ = "0.1.0"
 
@@ -963,13 +985,126 @@ def _int(v, default):
         return default
 
 
-def _monitor_geometry():
-    """Geometry of the first monitor (GTK4 Gdk API), or None."""
+def _monitor_geometry(index=0):
+    """Geometry of monitor `index` (default the first; GTK4 Gdk API), or None."""
     disp = Gdk.Display.get_default()
     monitors = disp.get_monitors() if disp else None
     if not monitors or monitors.get_n_items() == 0:
         return None
-    return monitors.get_item(0).get_geometry()
+    if not 0 <= index < monitors.get_n_items():
+        index = 0
+    return monitors.get_item(index).get_geometry()
+
+
+ONBOARD_BUS = "org.onboard.Onboard"
+ONBOARD_PATH = "/org/onboard/Onboard/Keyboard"
+ONBOARD_IFACE = "org.onboard.Onboard.Keyboard"
+
+
+def _onboard_settings(schema):
+    """Gio.Settings for an Onboard schema, or None when Onboard is not installed."""
+    src = Gio.SettingsSchemaSource.get_default()
+    if src is None or src.lookup(schema, True) is None:
+        return None
+    return Gio.Settings.new(schema)
+
+
+def _onboard_dock_height():
+    """Height of Onboard docked at the bottom edge (X11), or None when it isn't docked there."""
+    win = _onboard_settings("org.onboard.window")
+    if win is None or not win.get_boolean("docking-enabled"):
+        return None
+    if win.get_string("docking-edge") != "bottom":
+        return None
+    g = _monitor_geometry()
+    portrait = g is not None and g.height > g.width
+    orient = _onboard_settings(f"org.onboard.window.{'portrait' if portrait else 'landscape'}")
+    return orient.get_int("dock-height") if orient is not None else None
+
+
+class X11Dock:
+    """Turn a GTK4 window into an X11 dock: no focus, on every desktop, above other
+    windows, pinned to a screen edge, optionally reserving its strip (_NET_WM_STRUT).
+    Talks to libX11 through ctypes on its own connection, so there is no extra dependency.
+    GTK4 can't position windows on X11 at all, so the geometry is set here too."""
+
+    def __init__(self):
+        lib = ctypes.util.find_library("X11") or "libX11.so.6"
+        x = ctypes.CDLL(lib)
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XInternAtom.restype = ctypes.c_ulong
+        x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x.XChangeProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ]  # fmt: skip
+        x.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        x.XMoveResizeWindow.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint,
+        ]  # fmt: skip
+        x.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        x.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XFlush.argtypes = [ctypes.c_void_p]
+        self.x = x
+        self.dpy = x.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("cannot open the X display")
+
+    def _atom(self, name):
+        return self.x.XInternAtom(self.dpy, name.encode(), 0)
+
+    def _set(self, xid, prop, typ, values):
+        # Format-32 properties are arrays of C longs in Xlib, whatever the word size.
+        data = (ctypes.c_long * len(values))(*values)
+        self.x.XChangeProperty(
+            self.dpy, xid, self._atom(prop), self._atom(typ), 32, 0, data, len(values)
+        )
+
+    def prepare(self, xid):
+        """Window type and state. Must run before the window is first mapped."""
+        self._set(xid, "_NET_WM_WINDOW_TYPE", "ATOM", [self._atom("_NET_WM_WINDOW_TYPE_DOCK")])
+        states = ("ABOVE", "STICKY", "SKIP_TASKBAR", "SKIP_PAGER")
+        self._set(xid, "_NET_WM_STATE", "ATOM", [self._atom(f"_NET_WM_STATE_{s}") for s in states])
+        self._set(xid, "_NET_WM_DESKTOP", "CARDINAL", [0xFFFFFFFF])
+        self._no_input(xid)
+        self.x.XFlush(self.dpy)
+
+    def _no_input(self, xid):
+        # WM_HINTS with InputHint set and input = False: the WM never gives it focus, so a
+        # tap lands the key in the window you were typing in. GTK rewrites WM_HINTS when it
+        # maps the window, so this runs again on every place().
+        self._set(xid, "WM_HINTS", "WM_HINTS", [1, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    def place(self, xid, x, y, w, h, top, reserve):
+        """Move/resize (device px) and set or clear the reserved strip at the edge."""
+        self._no_input(xid)
+        self.x.XMoveResizeWindow(self.dpy, xid, x, y, w, h)
+        if reserve:
+            # Struts count from the edge of the whole X screen, so a bottom strip covers
+            # everything from the top of the bar down (the keyboard below it included).
+            root_h = self.x.XDisplayHeight(self.dpy, self.x.XDefaultScreen(self.dpy))
+            band = y + h if top else root_h - y
+            strut = [0, 0, band, 0] if top else [0, 0, 0, band]
+            span = [x, x + w - 1]
+            partial = strut + [0, 0, 0, 0] + (span + [0, 0] if top else [0, 0] + span)
+            self._set(xid, "_NET_WM_STRUT_PARTIAL", "CARDINAL", partial)
+            self._set(xid, "_NET_WM_STRUT", "CARDINAL", strut)
+        else:
+            for prop in ("_NET_WM_STRUT_PARTIAL", "_NET_WM_STRUT"):
+                self.x.XDeleteProperty(self.dpy, xid, self._atom(prop))
+        self.x.XFlush(self.dpy)
+
+
+_X11_DOCK = None
+
+
+def x11_dock():
+    global _X11_DOCK
+    if _X11_DOCK is None:
+        _X11_DOCK = X11Dock()
+    return _X11_DOCK
 
 
 # Real on-screen keyboard height (logical px) as reported over D-Bus by the kde-keybar-fit
@@ -996,6 +1131,10 @@ def bottom_margin_px(cfg):
     # In always mode there is no on-screen keyboard to sit above, so hug the edge.
     if cfg.get("visibility") == "always" or os.environ.get("KEYBAR_ALWAYS"):
         return gap
+    if X11:
+        onboard = _onboard_dock_height()
+        if onboard is not None:
+            return onboard + gap
     if _KB_HEIGHT is not None:
         return int(round(_KB_HEIGHT)) + gap
     try:
@@ -1063,9 +1202,8 @@ def attach_repeat(button, codes, send, cfg):
     button.connect("unrealize", lambda *_: stop())
 
 
-def build_window(cfg, send, dictation=None, on_settings=None):
-    win = Gtk.Window()
-    win.add_css_class("kde-keybar")  # the bar's theme CSS is scoped to this class
+def setup_layer_shell(win, cfg):
+    """Wayland: anchor the window as a layer-shell surface (unchanged behaviour)."""
     GtkLayerShell.init_for_window(win)
     layers = {
         "background": GtkLayerShell.Layer.BACKGROUND,
@@ -1097,14 +1235,73 @@ def build_window(cfg, send, dictation=None, on_settings=None):
     # dock: false = overlay; "bar" = reserve the strip; "keyboard" = reserve the whole
     # band up to the top of the bar (keyboard margin + bar) so windows are pushed above
     # the on-screen keyboard too, not just the strip. true is an alias for "bar".
-    dock = cfg.get("dock", False)
-    dock = "bar" if dock is True else ("none" if not dock else str(dock))
+    dock = _dock_mode(cfg)
     if dock != "none":
         bar_h = _int(cfg.get("button_height_px", 54), 54) + 8
         if dock == "keyboard" and cfg.get("position") != "top":
             GtkLayerShell.set_exclusive_zone(win, bottom_margin_px(cfg) + bar_h)
         else:
             GtkLayerShell.set_exclusive_zone(win, bar_h)
+
+
+def _dock_mode(cfg):
+    dock = cfg.get("dock", False)
+    return "bar" if dock is True else ("none" if not dock else str(dock))
+
+
+def setup_x11_window(win, cfg):
+    """X11: an undecorated dock window that never takes focus, placed above the keyboard.
+    GTK4 can't position windows on X11, so X11Dock sets the geometry itself whenever the
+    window is mapped or the keyboard height changes (win.kde_keybar_place)."""
+    win.set_title("kde-keybar")
+    win.set_decorated(False)
+    win.set_resizable(False)
+    win.set_focusable(False)
+
+    def xid():
+        surface = win.get_surface()
+        return GdkX11.X11Surface.get_xid(surface) if surface is not None else None
+
+    def place(*_):
+        wid = xid()
+        if wid is None:
+            return False
+        g = _monitor_geometry(_int(cfg.get("monitor"), 0))
+        if g is None:
+            return False
+        scale = win.get_scale_factor() or 1
+        h = max(1, win.get_height()) * scale
+        x, w = g.x * scale, g.width * scale
+        top = cfg.get("position") == "top"
+        if top:
+            y = g.y * scale
+        else:
+            y = (g.y + g.height - bottom_margin_px(cfg)) * scale - h
+        x11_dock().place(wid, x, y, w, h, top, _dock_mode(cfg) != "none")
+        return False
+
+    def on_realize(_w):
+        wid = xid()
+        if wid is not None:
+            x11_dock().prepare(wid)
+
+    def on_map(_w):
+        place()
+        # The first map happens before GTK has the final height; place again once it has.
+        GLib.timeout_add(150, place)
+
+    win.connect_after("realize", on_realize)
+    win.connect_after("map", on_map)
+    win.kde_keybar_place = place
+
+
+def build_window(cfg, send, dictation=None, on_settings=None):
+    win = Gtk.Window()
+    win.add_css_class("kde-keybar")  # the bar's theme CSS is scoped to this class
+    if X11:
+        setup_x11_window(win, cfg)
+    else:
+        setup_layer_shell(win, cfg)
 
     # Buttons fill the width; `overflow` decides what happens when they do not fit:
     #   "scroll" (default) -> single row, extra scrolls sideways
@@ -1114,8 +1311,10 @@ def build_window(cfg, send, dictation=None, on_settings=None):
     bh = _int(cfg.get("button_height_px", 54), 54)
     minw = _int(cfg.get("button_min_width_px", 64), 64)
     sp = 4
-    g = _monitor_geometry()
+    g = _monitor_geometry(_int(cfg.get("monitor"), 0))
     screen_w = g.width if g is not None else 1280
+    if X11:
+        win.set_default_size(screen_w, -1)
 
     layers = {}
 
@@ -1242,18 +1441,24 @@ def apply_css(cfg, display, state):
 
 
 def setup_visibility(state):
-    """Subscribe once to KWin's OSK visibility and show/hide the current window.
-    KWin emits its own visibleChanged signal, not Properties.PropertiesChanged."""
+    """Subscribe once to the on-screen keyboard's visibility and show/hide the current
+    window. Wayland: KWin's virtual keyboard, which emits its own visibleChanged signal,
+    not Properties.PropertiesChanged. X11: Onboard's D-Bus Keyboard object."""
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    if X11:
+        src, path, iface, prop = ONBOARD_BUS, ONBOARD_PATH, ONBOARD_IFACE, "Visible"
+    else:
+        src, path = "org.kde.KWin", "/VirtualKeyboard"
+        iface, prop = "org.kde.kwin.VirtualKeyboard", "visible"
 
     def get_visible():
         try:
             r = bus.call_sync(
-                "org.kde.KWin",
-                "/VirtualKeyboard",
+                src,
+                path,
                 "org.freedesktop.DBus.Properties",
                 "Get",
-                GLib.Variant("(ss)", ("org.kde.kwin.VirtualKeyboard", "visible")),
+                GLib.Variant("(ss)", (iface, prop)),
                 GLib.VariantType("(v)"),
                 Gio.DBusCallFlags.NONE,
                 -1,
@@ -1275,16 +1480,54 @@ def setup_visibility(state):
             win.kde_keybar_show_layer("main")  # a half-finished Ctrl+… does not linger
         win.set_visible(visible)
 
-    for member in ("visibleChanged", "enabledChanged", "activeChanged"):
+    if X11:
+        # Onboard announces Visible through the standard PropertiesChanged; also catch it
+        # starting or quitting (NameOwnerChanged), and its dock height or edge changing.
         bus.signal_subscribe(
-            "org.kde.KWin",
-            "org.kde.kwin.VirtualKeyboard",
-            member,
-            "/VirtualKeyboard",
-            None,
+            ONBOARD_BUS,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            ONBOARD_PATH,
+            ONBOARD_IFACE,
             Gio.DBusSignalFlags.NONE,
             lambda *a: refresh(),
         )
+        bus.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            ONBOARD_BUS,
+            Gio.DBusSignalFlags.NONE,
+            lambda *a: refresh(),
+        )
+
+        def replace(*_):
+            win, cfg = state.get("win"), state.get("cfg")
+            if win is not None and cfg is not None:
+                apply_bottom_margin(win, cfg)
+
+        state["onboard_settings"] = []
+        for schema in (
+            "org.onboard.window",
+            "org.onboard.window.landscape",
+            "org.onboard.window.portrait",
+        ):
+            st = _onboard_settings(schema)
+            if st is not None:
+                st.connect("changed", replace)
+                state["onboard_settings"].append(st)  # keep a reference, or no signals
+    else:
+        for member in ("visibleChanged", "enabledChanged", "activeChanged"):
+            bus.signal_subscribe(
+                "org.kde.KWin",
+                "org.kde.kwin.VirtualKeyboard",
+                member,
+                "/VirtualKeyboard",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                lambda *a: refresh(),
+            )
     state["refresh_visibility"] = refresh
 
 
@@ -1430,6 +1673,10 @@ def validate_config_data(cfg):
 
 def apply_bottom_margin(win, cfg):
     """Re-apply the bottom margin (and keyboard dock zone) to a live window."""
+    if X11:
+        if hasattr(win, "kde_keybar_place"):
+            win.kde_keybar_place()
+        return
     if cfg.get("position") == "top":
         return
     GtkLayerShell.set_margin(win, GtkLayerShell.Edge.BOTTOM, bottom_margin_px(cfg))

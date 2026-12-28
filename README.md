@@ -73,11 +73,11 @@ Full details: **[docs/installation.md](docs/installation.md)**.
 
 ## Compatibility
 
-Built for KDE Plasma 6 on Wayland. Works partially on wlroots compositors (sway, Hyprland) with `visibility: "always"`. Not GNOME/Mutter or X11 yet. See [docs/compatibility.md](docs/compatibility.md).
+Built for KDE Plasma 6 on Wayland. Also runs on Plasma X11 next to Onboard, as an X11 dock window. Works partially on wlroots compositors (sway, Hyprland) with `visibility: "always"`. Not GNOME/Mutter yet. See [docs/compatibility.md](docs/compatibility.md).
 
 ## Roadmap
 
-- GNOME (Mutter) and X11 support via a non-layer-shell fallback window. Tracked in the [issues](https://github.com/thereisnotime/kde-keybar/issues).
+- GNOME (Mutter) support via a non-layer-shell fallback window. Tracked in the [issues](https://github.com/thereisnotime/kde-keybar/issues).
 - A Plasma panel widget variant for keys docked in the taskbar.
 
 ## Development
