@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Run with the system `/usr/bin/python3` instead of the first `python3` on PATH. The bar needs
+  the distro's PyGObject; with asdf, pyenv or a venv first on PATH (the systemd user service
+  inherits the session PATH) it picked a Python without `gi` and exited in a restart loop.
+
 ### Added
 
 - X11 support (Plasma X11): when the session is X11 the bar skips layer-shell and becomes an

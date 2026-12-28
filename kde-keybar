@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """
 kde-keybar — a layer-shell strip of injectable keys (Esc / Tab / Ctrl+C / arrows / …)
 that appears together with the on-screen keyboard on KDE Plasma Wayland.
