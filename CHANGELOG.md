@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- X11 support (Plasma X11): when the session is X11 the bar skips layer-shell and becomes an
+  X11 dock window through libX11 (ctypes, no new dependency): above, on all desktops, out of
+  the taskbar, and never focused, so taps keep the focus where you are typing. It shows and
+  hides with Onboard over D-Bus and sits on top of Onboard's docked keyboard, following its dock
+  height. `dock` reserves space with `_NET_WM_STRUT`. `KEYBAR_BACKEND=x11|wayland` forces the
+  backend. Before this the service exited and restarted in a loop on X11. Wayland is unchanged.
+
 - Settings window: tap the new `⚙` button (`{"action": "settings"}`, appended to the
   default set) or run `kde-keybar --settings [general|dictation|buttons]` to edit the config
   in a plain GTK4 window with General, Dictation and Buttons tabs. Saving validates like

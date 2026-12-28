@@ -59,6 +59,36 @@ install -Dm644 config/kde-keybar.example.json ~/.config/kde-keybar.json
 
 The config file is auto-created on first run if it does not exist, so copying the example is optional.
 
+## X11 with Onboard
+
+In a Plasma X11 session the bar follows Onboard instead of KWin's virtual keyboard (see
+[compatibility](compatibility.md#x11)). Make Onboard pop up on text focus, docked at the bottom:
+
+```sh
+sudo apt install onboard        # or: sudo dnf install onboard
+gsettings set org.onboard.auto-show enabled true
+gsettings set org.onboard.auto-show tablet-mode-detection-enabled false
+gsettings set org.onboard.auto-show keyboard-device-detection-enabled false
+gsettings set org.onboard.window docking-enabled true
+gsettings set org.onboard.window docking-edge bottom
+gsettings set org.onboard.window docking-shrink-workarea true
+gsettings set org.gnome.desktop.interface toolkit-accessibility true
+# Qt apps (Konsole, Kate, ...) only report text focus over AT-SPI with this; log in again after
+mkdir -p ~/.config/environment.d && echo QT_ACCESSIBILITY=1 > ~/.config/environment.d/60-qt-accessibility.conf
+```
+
+Start Onboard with the session (Onboard's own autostart entry is limited to other desktops), for
+X11 only so it stays out of a Wayland session:
+
+```ini
+# ~/.config/autostart/onboard-x11.desktop
+[Desktop Entry]
+Type=Application
+Name=Onboard
+Exec=sh -c '[ "$XDG_SESSION_TYPE" = x11 ] && exec onboard --startup-delay=3.0'
+OnlyShowIn=KDE;
+```
+
 ## ydotool setup
 
 kde-keybar injects keys through `ydotoold`, which needs access to `/dev/uinput`. The easy path:
