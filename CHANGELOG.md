@@ -9,12 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- X11: the bar sits on Onboard's actual window instead of computing the spot from Onboard's
+  `dock-height` setting. Onboard docks above the panel and its size can differ from the setting,
+  so the bar overlapped the top key row. It also follows Onboard when its size changes.
 - Run with the system `/usr/bin/python3` instead of the first `python3` on PATH. The bar needs
   the distro's PyGObject; with asdf, pyenv or a venv first on PATH (the systemd user service
   inherits the session PATH) it picked a Python without `gi` and exited in a restart loop.
 
 ### Added
 
+- `data/onboard/`: an Onboard theme matching the `onedark` bar theme (X11).
 - X11 support (Plasma X11): when the session is X11 the bar skips layer-shell and becomes an
   X11 dock window through libX11 (ctypes, no new dependency): above, on all desktops, out of
   the taskbar, and never focused, so taps keep the focus where you are typing. It shows and

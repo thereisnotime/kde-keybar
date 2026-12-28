@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<!-- Matches kde-keybar "onedark": background rgba(40,44,52,0.94), keys #3b4048 / border #4b5263 /
+     label #abb2bf, hover #434955, pressed and latched #61afef. One key style for all keys, like the bar. -->
+<color_scheme name="Keybar OneDark" format="2.1">
+    <window type="key-popup">
+        <color element="border" rgb="#4b5263" opacity="1.0"/>
+    </window>
+
+    <layer> <color element="background" rgb="#282c34" opacity="0.94"/> </layer>
+    <layer> <color element="background" rgb="#282c34" opacity="0.94"/> </layer>
+    <layer> <color element="background" rgb="#282c34" opacity="0.94"/> </layer>
+
+    <key_group>
+        <color element="fill"   rgb="#3b4048"/>
+        <color element="fill"   rgb="#434955" hover="true"/>
+        <color element="fill"   rgb="#61afef" pressed="true"/>
+        <color element="fill"   rgb="#61afef" active="true"/>
+        <color element="fill"   rgb="#61afef" locked="true"/>
+        <color element="stroke" rgb="#4b5263"/>
+        <color element="stroke" rgb="#61afef" pressed="true"/>
+        <color element="label"  rgb="#abb2bf"/>
+        <color element="label"  rgb="#ffffff" pressed="true"/>
+        <color element="label"  rgb="#ffffff" active="true"/>
+        <color element="label"  rgb="#ffffff" locked="true"/>
+        <color element="label"  rgb="#ffffff" hover="true"/>
+        icon0
+
+        <!-- icon keys (layer switch, emoji, ...): same look as the rest -->
+        <key_group>
+            <color element="fill" rgb="#3b4048"/>
+            <color element="fill" rgb="#434955" hover="true"/>
+            <color element="fill" rgb="#61afef" pressed="true"/>
+            <color element="fill" rgb="#61afef" active="true"/>
+            <color element="fill" rgb="#61afef" locked="true"/>
+            icon1, icon2, icon3, layer, sublayer
+        </key_group>
+
+        <!-- word suggestions -->
+        <key_group>
+            <color element="fill" rgb="#2f333b"/>
+            <color element="fill" rgb="#434955" hover="true"/>
+            <color element="fill" rgb="#61afef" pressed="true"/>
+            prediction, wordlist, pause-learning.wordlist, language.wordlist, hide.wordlist
+        </key_group>
+    </key_group>
+</color_scheme>

@@ -89,6 +89,16 @@ Exec=sh -c '[ "$XDG_SESSION_TYPE" = x11 ] && exec onboard --startup-delay=3.0'
 OnlyShowIn=KDE;
 ```
 
+To make Onboard look like the bar's `onedark` theme and drop the keys the bar already has (F-keys,
+Ins/Del/Page block), use the theme in `data/onboard/` and the Compact layout:
+
+```sh
+mkdir -p ~/.local/share/onboard/themes
+cp data/onboard/KeybarOneDark.* ~/.local/share/onboard/themes/
+gsettings set org.onboard theme ~/.local/share/onboard/themes/KeybarOneDark.theme
+gsettings set org.onboard layout /usr/share/onboard/layouts/Compact.onboard
+```
+
 ## ydotool setup
 
 kde-keybar injects keys through `ydotoold`, which needs access to `/dev/uinput`. The easy path:

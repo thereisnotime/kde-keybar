@@ -1022,6 +1022,21 @@ def _onboard_dock_height():
     return orient.get_int("dock-height") if orient is not None else None
 
 
+def _follow_keyboard(cfg):
+    """True when the bar sits on the keyboard: no fixed margin and not in always mode."""
+    if os.environ.get("KEYBAR_MARGIN") or cfg.get("margin_px") is not None:
+        return False
+    return not (cfg.get("visibility") == "always" or os.environ.get("KEYBAR_ALWAYS"))
+
+
+def _onboard_window():
+    """(x, y, w, h) of Onboard's docked window on X11 (device px), or None."""
+    try:
+        return x11_dock().window_with_class("onboard", "DOCK")
+    except Exception:
+        return None
+
+
 class X11Dock:
     """Turn a GTK4 window into an X11 dock: no focus, on every desktop, above other
     windows, pinned to a screen edge, optionally reserving its strip (_NET_WM_STRUT).
@@ -1047,13 +1062,84 @@ class X11Dock:
         x.XDefaultScreen.argtypes = [ctypes.c_void_p]
         x.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
         x.XFlush.argtypes = [ctypes.c_void_p]
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        ul, c_int, c_uint = ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
+        x.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ul, ul, ctypes.c_long, ctypes.c_long, c_int, ul,
+            ctypes.POINTER(ul), ctypes.POINTER(c_int), ctypes.POINTER(ul), ctypes.POINTER(ul),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]  # fmt: skip
+        x.XFree.argtypes = [ctypes.c_void_p]
+        x.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ul, ctypes.POINTER(ul), ctypes.POINTER(c_int), ctypes.POINTER(c_int),
+            ctypes.POINTER(c_uint), ctypes.POINTER(c_uint), ctypes.POINTER(c_uint),
+            ctypes.POINTER(c_uint),
+        ]  # fmt: skip
+        x.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ul, ul, c_int, c_int,
+            ctypes.POINTER(c_int), ctypes.POINTER(c_int), ctypes.POINTER(ul),
+        ]  # fmt: skip
         self.x = x
         self.dpy = x.XOpenDisplay(None)
         if not self.dpy:
             raise RuntimeError("cannot open the X display")
+        self.root = x.XDefaultRootWindow(self.dpy)
 
     def _atom(self, name):
         return self.x.XInternAtom(self.dpy, name.encode(), 0)
+
+    def _get(self, xid, prop, length=1024):
+        """Raw property data: (format, bytes), or (0, b"") when it isn't set."""
+        typ, fmt = ctypes.c_ulong(), ctypes.c_int()
+        n, after, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        rc = self.x.XGetWindowProperty(
+            self.dpy, xid, self._atom(prop), 0, length, 0, 0,  # AnyPropertyType
+            ctypes.byref(typ), ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(after),
+            ctypes.byref(data),
+        )  # fmt: skip
+        if rc != 0 or not data.value:
+            return 0, b""
+        try:
+            # Format 32 comes back as C longs, whatever the word size.
+            size = {8: 1, 16: ctypes.sizeof(ctypes.c_short), 32: ctypes.sizeof(ctypes.c_long)}
+            return fmt.value, ctypes.string_at(data.value, n.value * size.get(fmt.value, 1))
+        finally:
+            self.x.XFree(data)
+
+    def _longs(self, xid, prop):
+        fmt, raw = self._get(xid, prop)
+        if fmt != 32:
+            return []
+        return list(
+            (ctypes.c_long * (len(raw) // ctypes.sizeof(ctypes.c_long))).from_buffer_copy(raw)
+        )
+
+    def window_with_class(self, wm_class, window_type=None):
+        """Absolute (x, y, w, h) of the first managed window whose WM_CLASS contains
+        `wm_class` (and, if given, has that _NET_WM_WINDOW_TYPE), or None."""
+        want_type = self._atom(f"_NET_WM_WINDOW_TYPE_{window_type}") if window_type else None
+        for wid in self._longs(self.root, "_NET_CLIENT_LIST"):
+            wid &= 0xFFFFFFFF
+            _, cls = self._get(wid, "WM_CLASS")
+            if wm_class.encode() not in cls.split(b"\0"):
+                continue
+            if want_type is not None and want_type not in self._longs(wid, "_NET_WM_WINDOW_TYPE"):
+                continue
+            root, gx, gy = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_int()
+            w, h, bw, depth = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+            if not self.x.XGetGeometry(
+                self.dpy, wid, ctypes.byref(root), ctypes.byref(gx), ctypes.byref(gy),
+                ctypes.byref(w), ctypes.byref(h), ctypes.byref(bw), ctypes.byref(depth),
+            ):  # fmt: skip
+                continue
+            ax, ay, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+            self.x.XTranslateCoordinates(
+                self.dpy, wid, self.root, 0, 0, ctypes.byref(ax), ctypes.byref(ay),
+                ctypes.byref(child),
+            )  # fmt: skip
+            return ax.value, ay.value, w.value, h.value
+        return None
 
     def _set(self, xid, prop, typ, values):
         # Format-32 properties are arrays of C longs in Xlib, whatever the word size.
@@ -1273,8 +1359,13 @@ def setup_x11_window(win, cfg):
         h = max(1, win.get_height()) * scale
         x, w = g.x * scale, g.width * scale
         top = cfg.get("position") == "top"
+        onboard = None if top or not _follow_keyboard(cfg) else _onboard_window()
         if top:
             y = g.y * scale
+        elif onboard is not None:
+            # Right on top of Onboard's real window: it docks above panels and can grow
+            # (theme, layout, rotation), so its gsettings dock-height alone isn't enough.
+            y = onboard[1] - _int(cfg.get("gap_px", 0), 0) * scale - h
         else:
             y = (g.y + g.height - bottom_margin_px(cfg)) * scale - h
         x11_dock().place(wid, x, y, w, h, top, _dock_mode(cfg) != "none")
@@ -1287,8 +1378,10 @@ def setup_x11_window(win, cfg):
 
     def on_map(_w):
         place()
-        # The first map happens before GTK has the final height; place again once it has.
+        # The first map happens before GTK has the final height, and Onboard can still be
+        # mapping or resizing right after it reports Visible; place again once both settled.
         GLib.timeout_add(150, place)
+        GLib.timeout_add(600, place)
 
     win.connect_after("realize", on_realize)
     win.connect_after("map", on_map)
@@ -1479,6 +1572,10 @@ def setup_visibility(state):
         if not visible and hasattr(win, "kde_keybar_show_layer"):
             win.kde_keybar_show_layer("main")  # a half-finished Ctrl+… does not linger
         win.set_visible(visible)
+        if X11 and visible and hasattr(win, "kde_keybar_place"):
+            # Already mapped (always mode, or Onboard toggled fast): no map signal, so follow
+            # Onboard's window once it has settled.
+            GLib.timeout_add(300, win.kde_keybar_place)
 
     if X11:
         # Onboard announces Visible through the standard PropertiesChanged; also catch it
@@ -1676,6 +1773,9 @@ def apply_bottom_margin(win, cfg):
     if X11:
         if hasattr(win, "kde_keybar_place"):
             win.kde_keybar_place()
+            # Onboard applies its own settings change a moment later; follow its window then.
+            GLib.timeout_add(300, win.kde_keybar_place)
+            GLib.timeout_add(900, win.kde_keybar_place)
         return
     if cfg.get("position") == "top":
         return
